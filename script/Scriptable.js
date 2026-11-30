@@ -1,6 +1,8 @@
-// ============= 极核 ZEEHO · Scriptable（单账号版 v2.4） =============
+// ============= 极核 ZEEHO · Scriptable（单账号版 v2.5） =============
 // 单账号：只维护一个账号，菜单内可随时「手机号登录 / 粘贴 Token」重设
 // 功能全集：自动签到 / 盲盒 / 补签 / 发布动态 · 车辆控制 · 充电监控 · 小组件（小 / 中 / 大 + 锁屏圆形 / 长方形）
+// v2.5：⌨️ 适配 Scriptable 1.8.3——Alert.textFieldValue 失效，统一改用 readTextField（WebView 输入兜底），修复手机号/验证码/Token 无法输入
+// v2.5：🧩 组件必定渲染——Token 过期/异常/慢网络时也 setWidget，修复组件报 "Call Script.setWidget() to set the content of the widget."
 // v2.4：🎁盲盒修正——开盒实为 GET /H5/signin/lottery?boxType=0（2026-10-24 真实开盒日实测成功 +1288 分；旧 POST ?dateTime= 恒 40000，v1.6 系非开盒日探测误判），识别 ALREADY_LOTTERY/NO_LOTTERY
 // v2.3：🧩卡片按车辆数量自适应填充剩余空间（2/3 辆车均匀分布不留大片空白）；胎压未绑定时整行隐藏不再显示字样
 // v2.2：⚡当天总电耗——服务端 powerUseToday>0 直接用，否则按 电池容量×满电电压×当日(放电+回充) 计算（标「（算）」，需在配置设 batteryAh/vFull）；🚫离线车缺失数据显示「—」不再误读为 0
@@ -491,7 +493,63 @@ function toQuery(params = {}) {
 }
 
 function cleanToken(token) {
-  return String(token || "").replace(/^[bB]earer\s+/i, "").trim();
+  // v2.5：兼容剪贴板来源的 Token 杂质——剥离 Authorization:/Bearer 前缀、首尾引号与全部空白换行（JWT 串内无空白）
+  let t = String(token || "");
+  t = t.replace(/^Authorization\s*:?\s*/i, "");
+  t = t.replace(/^[bB]earer\s+/i, "");
+  t = t.replace(/^["'`]+|["'`]+$/g, "");
+  t = t.replace(/\s+/g, "");
+  return t;
+}
+
+// v2.5 WebView 网页输入（新版 Scriptable 的 Alert.textFieldValue 失效时的现场输入兜底）：
+// 打开内嵌网页 textarea，用户打字/粘贴/编辑后点左上角「完成」关闭，脚本读回输入值（与 Alert 独立，不受其 bug 影响）
+async function webViewPrompt(title, initial = "", placeholder = "", hint = "") {
+  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const html = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:-apple-system;padding:16px;background:#f2f2f7;margin:0}h3{margin:0 0 10px;font-size:17px}textarea{width:100%;height:38vh;font-size:16px;padding:10px;border-radius:8px;border:1px solid #ccc;box-sizing:border-box;-webkit-user-select:text}.tip{color:#666;font-size:13px;margin-top:8px}button{margin-top:12px;width:100%;padding:12px;font-size:16px;background:#2C76F2;color:#fff;border:none;border-radius:8px}</style></head><body><h3>${esc(title)}</h3>${hint ? `<div class="tip" style="margin-bottom:8px">${esc(hint)}</div>` : ""}<textarea id="t" placeholder="${esc(placeholder)}">${esc(initial)}</textarea><div style="display:flex;gap:10px;margin-top:12px"><button style="flex:1;margin:0" onclick="document.getElementById('tip').style.display='block'">✅ 记住内容</button><button style="flex:1;margin:0;background:#8e8e93" onclick="document.getElementById('t').value='';document.getElementById('t').focus()">🗑 清空重填</button></div><div id="tip" class="tip" style="display:none">已记录，点左上角「完成」关闭本页返回脚本</div></body></html>`;
+  const wv = new WebView();
+  await wv.loadHTML(html);
+  await wv.present(false);
+  try {
+    const v = await wv.evaluateJavaScript("String(document.getElementById('t').value || '')");
+    return String(v || "").trim();
+  } catch (e) { return ""; }
+}
+
+// v2.5c 输入（单页化 + 智能直达）：说明、剪贴板预填、输入框合并进一个 WebView 页面，点菜单后直接弹输入页
+// clipboard:true 场景自动预填剪贴板内容（Token/验证码/手机号/URL 等“刚复制好”的内容）；
+// smartToken:true 场景检测到剪贴板像 Token 时直接弹确认窗（连输入页都省了）；
+// 编辑型场景预填 initial（当前值）；textarea 支持现场打字 / 长按粘贴 / 清空重填
+function looksLikeToken(s) {
+  const t = String(s || "").replace(/\s+/g, "");
+  if (!t) return false;
+  if (/^eyJ[A-Za-z0-9_-]{20,}\./.test(t)) return true; // JWT 形态
+  return t.length >= 80;                               // 长随机串形态
+}
+async function readTextField(alert, idx, opts = {}) {
+  let clip = "";
+  try { clip = String(Pasteboard.paste() || "").trim(); } catch (e) { clip = ""; }
+  // B2 智能直达：Token 场景且剪贴板内容像 Token → 一步确认，无需打开输入页
+  if (opts.smartToken && clip && looksLikeToken(clip)) {
+    const a = new Alert();
+    a.title = "🔑 检测到剪贴板 Token";
+    a.message = `长度 ${clip.replace(/\s+/g, "").length} · 开头 ${clip.replace(/\s+/g, "").substring(0, 12)}…\n\n是否直接使用？`;
+    a.addAction("✅ 直接使用");
+    a.addAction("⌨️ 打开输入页查看/修改");
+    a.addCancelAction("取消");
+    const r = await a.present();
+    if (r === 0) return clip;
+    if (r === -1) return "";
+  }
+  // 单页输入：编辑型场景预填当前值；复制型场景自动预填剪贴板
+  let prefill = String(opts.initial || "");
+  const clipFilled = !prefill && opts.clipboard && clip;
+  if (clipFilled) prefill = clip;
+  const hint2 = (opts.hint ? opts.hint + "\n\n" : "") +
+    (clipFilled ? "💡 已自动填入剪贴板内容，确认无误点左上角「完成」；不对可打字或长按输入框修改\n" : "");
+  try {
+    return await webViewPrompt(opts.title || "请输入内容", prefill, opts.placeholder || "", hint2);
+  } catch (e) { return ""; }
 }
 
 const SERVER_NAME = getParam("server_name") || getParam("serverName") || "SMART";
@@ -794,22 +852,18 @@ async function requestWriteWithFallback(method, url, params, data, token, label)
 
 // ========== Token过期处理（更新当前账号的Token） ==========
 async function handleTokenExpired() {
-  if (config.runsInWidget) return false;
+  // 组件场景（含组件预览：runsInWidget 可能为 false，但 widgetFamily 有值）不能弹输入框
+  if (config.runsInWidget || config.widgetFamily) return false;
   
   logDebug("Token过期", "显示更新弹窗");
   const acc = CURRENT_ACC || pickAccountForWidget(getStore());
   
-  const alert = new Alert();
-  alert.title = "🔑 Token已过期";
-  alert.message = `账号「${acc ? dispName(acc) : "默认"}」的Token已过期，请登录极核App抓包获取新Token。\n\n获取方式：\n1. 打开ZEEHO App\n2. 抓包获取Authorization头\n3. 复制Token内容粘贴到下方\n\n💡 也可在菜单→账号 / Token 里用「手机号登录」免抓包更新`;
-  alert.addTextField("粘贴新Token", "");
-  alert.addAction("✅ 更新Token");
-  alert.addCancelAction("取消");
-  
-  const idx = await alert.present();
-  if (idx === -1) return false;
-  
-  const newToken = cleanToken(alert.textFieldValue(0));
+  const newToken = cleanToken(await readTextField(null, 0, {
+    title: "🔑 Token已过期 · 更新Token",
+    smartToken: true,
+    clipboard: true,
+    hint: `账号「${acc ? dispName(acc) : "默认"}」的Token已过期。\n获取：打开ZEEHO App → 抓包获取 Authorization 头 → 复制 Token 内容后打开本页\n也可在菜单→账号 / Token 里用「手机号登录」免抓包更新`,
+  }));
   if (!newToken) {
     await simpleAlert("❌ Token不能为空", "请粘贴有效的Token");
     return false;
@@ -821,7 +875,7 @@ async function handleTokenExpired() {
     saveStore(getStore());
   } else {
     // 兼容旧版无账号场景：仍写回脚本顶部
-    await saveTokenToScript(alert.textFieldValue(0).trim());
+    await saveTokenToScript(newToken);
   }
   
   await simpleAlert("✅ Token已更新", `新Token: ${newToken.substring(0, 10)}...\n已保存，请重新运行脚本。`);
@@ -1991,27 +2045,21 @@ async function chooseVehicle(token) {
 }
 
 async function promptForToken(initial = "") {
-  const a = new Alert();
-  a.title = "🔑 设置Token";
-  a.message = "请粘贴ZEEHO Token。\n\n获取方式：\n1. 打开ZEEHO App\n2. 抓包获取Authorization头\n3. 复制Token内容粘贴到下方\n\n💡 输入后会自动保存到脚本顶部的 HARDCODED_TOKEN";
-  a.addTextField("在此粘贴Token包括Bearer ", initial);
-  a.addAction("确定");
-  a.addCancelAction("取消");
-  const idx = await a.present();
-  if (idx === -1) throw new Error("已取消");
-  return a.textFieldValue(0).trim();
+  return cleanToken(await readTextField(null, 0, {
+    title: "🔑 设置Token",
+    initial,
+    smartToken: true,
+    clipboard: true,
+    hint: "请粘贴 ZEEHO Token（会自动保存到脚本顶部的 HARDCODED_TOKEN）\n获取：打开ZEEHO App → 抓包获取 Authorization 头 → 复制 Token 内容后打开本页",
+  }));
 }
 
 async function promptForImageUrl(initial = "") {
-  const a = new Alert();
-  a.title = "车辆图片";
-  a.message = "输入URL可自定义图片，留空则自动抓取app图片";
-  a.addTextField("默认留空自动抓取图片", initial);
-  a.addAction("确定");
-  a.addCancelAction("跳过");
-  const idx = await a.present();
-  if (idx === -1) return "";
-  return a.textFieldValue(0).trim();
+  return await readTextField(null, 0, {
+    title: "车辆图片",
+    initial,
+    hint: "输入 URL 可自定义图片，留空则自动抓取 app 图片",
+  });
 }
 
 async function saveTokenToScript(token) {
@@ -2204,14 +2252,11 @@ async function finalizeAccount({ token, userId, userName, phone, picked, vehicle
 
 // 手机号登录设置账号（免抓包）
 async function addAccountByPhone() {
-  const pa = new Alert();
-  pa.title = "📱 手机号登录（免抓包）";
-  pa.message = "输入极核 App 注册手机号，将发送短信验证码";
-  pa.addTextField("手机号（11位）", "");
-  pa.addAction("发送验证码");
-  pa.addCancelAction("取消");
-  if ((await pa.present()) === -1) return null;
-  const phone = pa.textFieldValue(0).trim();
+  const phone = await readTextField(null, 0, {
+    title: "📱 手机号登录（免抓包）",
+    clipboard: true,
+    hint: "输入极核 App 注册手机号（11位），将发送短信验证码",
+  });
   if (!/^1\d{10}$/.test(phone)) {
     await simpleAlert("❌ 手机号格式不对", "应为11位数字");
     return null;
@@ -2223,14 +2268,11 @@ async function addAccountByPhone() {
     return null;
   }
 
-  const ca = new Alert();
-  ca.title = "🔢 输入验证码";
-  ca.message = `已发送至 ${phone.slice(0, 3)}****${phone.slice(-4)}`;
-  ca.addTextField("短信验证码", "");
-  ca.addAction("登录");
-  ca.addCancelAction("取消");
-  if ((await ca.present()) === -1) return null;
-  const code = ca.textFieldValue(0).trim();
+  const code = await readTextField(null, 0, {
+    title: "🔢 输入验证码",
+    clipboard: true,
+    hint: `验证码已发送至 ${phone.slice(0, 3)}****${phone.slice(-4)}\n从短信直接复制验证码，打开本页即已自动填入`,
+  });
   if (!code) { await simpleAlert("❌ 验证码为空", "请重新输入"); return null; }
 
   const login = await loginByPhoneReq(phone, code);
@@ -3548,8 +3590,8 @@ async function runSinglePipeline(acc, vinNo, opts = {}) {
     } catch (e) {
       const errMsg = String(e?.message || e);
       if (errMsg === "TOKEN_EXPIRED") {
-        await handleTokenExpired();
-        Script.complete();
+        // 组件里必须落到「Token已过期」占位组件，直接 Script.complete() 会报 Call Script.setWidget()
+        await handleTokenExpiredInMain(isWidget);
         return;
       }
       postStatus = "failed";
@@ -3897,16 +3939,14 @@ async function menuMonitor() {
       await simpleAlert("🔋 检测完成", `${dispName(acc)}\n${b.chargeStateStr} · ${Number(b.soc || 0)}%${b.socEstimated ? "（估算）" : ""} · ${b.voltage ? b.voltage.toFixed(1) + "V" : "无电压数据"}${remain != null ? `\n⏱ 充电剩余约 ${fmtRemainMin(remain)}（${Number(b.current).toFixed(1)}A）` : ""}\n${tail}`);
     } catch (e) { await simpleAlert("❌ 检测失败", friendlyErr(e)); }
   } else if (idx === 1) {
-    const pa = new Alert();
-    pa.title = "驻留监控设置";
-    pa.message = "保持脚本前台运行期间，按间隔轮询充电状态并通知（充满 / 低电量）";
-    pa.addTextField(`间隔分钟(默认${cfg.monitorIntervalMin})`, String(cfg.monitorIntervalMin));
-    pa.addTextField(`持续分钟(默认${cfg.monitorDurationMin})`, String(cfg.monitorDurationMin));
-    pa.addAction("开始监控");
-    pa.addCancelAction("取消");
-    if ((await pa.present()) === -1) return;
-    const iv = Number(pa.textFieldValue(0)) || cfg.monitorIntervalMin;
-    const dur = Number(pa.textFieldValue(1)) || cfg.monitorDurationMin;
+    const cv = await readTextField(null, 0, {
+      title: "⏱ 驻留监控参数",
+      initial: `${cfg.monitorIntervalMin}\n${cfg.monitorDurationMin}`,
+      hint: `保持脚本前台运行期间，按间隔轮询充电状态并通知（充满 / 低电量）\n第一行=间隔分钟，第二行=持续分钟（默认 ${cfg.monitorIntervalMin} / ${cfg.monitorDurationMin}）`,
+    });
+    const lines = cv.split(/\r?\n+/).map((x) => x.trim()).filter(Boolean);
+    const iv = Number(lines[0]) || cfg.monitorIntervalMin;
+    const dur = Number(lines[1]) || cfg.monitorDurationMin;
     cfg.monitorIntervalMin = iv;
     cfg.monitorDurationMin = dur;
     saveStore(getStore());
@@ -3932,14 +3972,11 @@ async function menuMonitor() {
     const vi = await va.present();
     if (vi === -1) return;
     const promptNum = async (title, message, curV, defV, unit) => {
-      const pa = new Alert();
-      pa.title = title;
-      pa.message = message;
-      pa.addTextField(unit, String(curV > 0 ? curV : defV));
-      pa.addAction("保存");
-      pa.addCancelAction("取消");
-      if ((await pa.present()) === -1) return null;
-      const v = Number(pa.textFieldValue(0));
+      const v = Number(await readTextField(null, 0, {
+        title: title,
+        initial: String(curV > 0 ? curV : defV),
+        hint: message + (unit ? `\n（单位：${unit}）` : ""),
+      }));
       if (!isFinite(v) || v <= 0) { await simpleAlert("❌ 无效数值", "请输入大于0的数字"); return null; }
       return v;
     };
@@ -3984,14 +4021,11 @@ async function menuMonitor() {
       saveStore(getStore());
       await simpleAlert("✅ 已设置", "满电通知：电量达到 100% 时提醒");
     } else if (mi === 1) {
-      const pa = new Alert();
-      pa.title = "设置电压伏数";
-      pa.message = "电压达到该数值即视为充满并通知（例如满电 84V）";
-      pa.addTextField("电压(V)", String(cur > 0 ? cur : 84));
-      pa.addAction("保存");
-      pa.addCancelAction("取消");
-      if ((await pa.present()) === -1) return;
-      const v = Number(pa.textFieldValue(0));
+      const v = Number(await readTextField(null, 0, {
+        title: "🔢 设置电压伏数",
+        initial: String(cur > 0 ? cur : 84),
+        hint: "电压达到该数值即视为充满并通知（例如满电 84V）",
+      }));
       if (!isFinite(v) || v <= 0) { await simpleAlert("❌ 无效数值", "请输入大于0的数字，如 84"); return; }
       cfg.voltageThreshold = v;
       saveStore(getStore());
@@ -4003,14 +4037,11 @@ async function menuMonitor() {
     saveStore(getStore());
     await simpleAlert("✅ 已更新", `充满通知：${getStore().cfg.notifyFull ? "开" : "关"}`);
   } else if (idx === 3) {
-    const pa = new Alert();
-    pa.title = "低电量提醒";
-    pa.message = `当前：${cfg.notifyLow ? "开" : "关"} · 阈值 ≤${cfg.lowThreshold}%\n修改阈值后自动开启；输入 0 表示关闭\n（电压模拟开启时，按估算百分比判断）`;
-    pa.addTextField("低电量阈值(%)", String(cfg.lowThreshold));
-    pa.addAction("保存");
-    pa.addCancelAction("取消");
-    if ((await pa.present()) === -1) return;
-    const v = Number(pa.textFieldValue(0));
+    const v = Number(await readTextField(null, 0, {
+      title: "🔋 低电量提醒",
+      initial: String(cfg.lowThreshold),
+      hint: `当前：${cfg.notifyLow ? "开" : "关"} · 阈值 ≤${cfg.lowThreshold}%\n修改阈值后自动开启；输入 0 表示关闭\n（电压模拟开启时，按估算百分比判断）`,
+    }));
     if (!isFinite(v) || v < 0) { await simpleAlert("❌ 无效数值", "请输入数字"); return; }
     if (v === 0) getStore().cfg.notifyLow = false;
     else { getStore().cfg.notifyLow = true; getStore().cfg.lowThreshold = v; }
@@ -4167,14 +4198,11 @@ async function menuSettings() {
     saveStore(getStore());
     await simpleAlert("✅ 已更新", `自动发布：${cfg.autoPost ? "开" : "关"}`);
   } else if (idx === 1) {
-    const pa = new Alert();
-    pa.title = "发布内容";
-    pa.message = "每天自动发布并删除的动态内容";
-    pa.addTextField("内容", cfg.postContent);
-    pa.addAction("保存");
-    pa.addCancelAction("取消");
-    if ((await pa.present()) === -1) return;
-    const v = pa.textFieldValue(0).trim();
+    const v = await readTextField(null, 0, {
+      title: "✏️ 发布内容",
+      initial: String(cfg.postContent || ""),
+      hint: "每天自动发布并删除的动态内容，可现场编辑",
+    });
     if (!v) { await simpleAlert("❌ 不能为空", "请填写内容"); return; }
     cfg.postContent = v;
     saveStore(getStore());
@@ -4184,14 +4212,11 @@ async function menuSettings() {
     saveStore(getStore());
     await simpleAlert("✅ 已更新", `自动补签：${cfg.autoSupplement ? "开" : "关"}`);
   } else if (idx === 3) {
-    const pa = new Alert();
-    pa.title = "云端控车 AES 密钥";
-    pa.message = "32位十六进制字符串，用于开/关锁加密（已内置默认密钥）";
-    pa.addTextField("AES Key", cfg.aesKey);
-    pa.addAction("保存");
-    pa.addCancelAction("取消");
-    if ((await pa.present()) === -1) return;
-    const v = pa.textFieldValue(0).trim();
+    const v = await readTextField(null, 0, {
+      title: "🔐 云端控车 AES 密钥",
+      initial: String(cfg.aesKey || ""),
+      hint: "32位十六进制字符串，用于开/关锁加密（已内置默认密钥）",
+    });
     if (!/^[0-9a-fA-F]{32}$/.test(v)) { await simpleAlert("❌ 格式错误", "需为32位十六进制字符"); return; }
     cfg.aesKey = v;
     saveStore(getStore());
@@ -4363,10 +4388,28 @@ async function main() {
   }
 
   // ===== 组件运行（外层兜底：任何异常都必须 setWidget，避免出现 "Call Script.setWidget()"） =====
+  // 慢网络 watchdog：20 秒还没渲染出组件就先铺占位，避免 iOS 结束时提示 Call Script.setWidget()
+  let widgetShown = false;
+  let watchdog = null;
+  const showWidget = (w) => {
+    if (widgetShown) return;
+    widgetShown = true;
+    try { if (watchdog) watchdog.invalidate(); } catch (_) { }
+    Script.setWidget(w);
+  };
+  try {
+    watchdog = Timer.schedule(20, false, () => {
+      if (widgetShown) return;
+      try {
+        Script.setWidget(buildFallbackWidget("⏳ 正在加载", "网络较慢，稍后会自动刷新"));
+        Script.complete();
+      } catch (_) { }
+    });
+  } catch (_) { }
   try {
     const acc = pickAccountForWidget(store);
     if (!acc || !acc.token) {
-      Script.setWidget(buildFallbackWidget("🔑 需要配置", acc
+      showWidget(buildFallbackWidget("🔑 需要配置", acc
         ? "账号缺少Token：请在 Scriptable 内运行脚本，菜单会自动引导设置"
         : "请在 Scriptable 内运行脚本，设置账号后即可显示"));
       Script.complete();
@@ -4375,14 +4418,14 @@ async function main() {
     setCurrentAcc(acc);
     const vinNo = (getParam("vin") || acc.activeVin || (acc.vehicles[0] && acc.vehicles[0].vinNo) || "").trim();
     if (!vinNo) {
-      Script.setWidget(buildFallbackWidget("🚗 未选择车辆", "请在 Scriptable 内运行脚本，选择要显示的车辆"));
+      showWidget(buildFallbackWidget("🚗 未选择车辆", "请在 Scriptable 内运行脚本，选择要显示的车辆"));
       Script.complete();
       return;
     }
 
     try {
       const dash = await runSinglePipeline(acc, vinNo, { isWidget: true });
-      if (!dash) { Script.setWidget(buildFallbackWidget()); Script.complete(); return; }
+      if (!dash) { showWidget(buildFallbackWidget()); Script.complete(); return; }
       // v1.8 大尺寸多车总览（先自动同步车辆列表，App 新绑定车辆自动填充）
       try { await syncVehiclesLite(acc, store); } catch (e) { }
       if ((config.widgetFamily || "medium") === "large" && acc.vehicles && acc.vehicles.length > 1) {
@@ -4393,21 +4436,32 @@ async function main() {
         const refreshMin = Number(getStore().cfg.refreshMin || 15);
         widget.refreshAfterDate = new Date(Date.now() + refreshMin * 60 * 1000);
       } catch { }
-      Script.setWidget(widget);
+      showWidget(widget);
       logStep("ZEEHO 极核助手", "ok", `充电: ${dash.chargeStateStr}`);
       Script.complete();
     } catch (e) {
       const msg = String(e?.message || e);
       if (msg === "TOKEN_EXPIRED") { await handleTokenExpiredInMain(true); return; }
       logStep("运行失败", "fail", msg);
-      Script.setWidget(buildFallbackWidget("⚠️ 运行失败", msg.slice(0, 60)));
+      showWidget(buildFallbackWidget("⚠️ 运行失败", msg.slice(0, 60)));
       Script.complete();
     }
   } catch (e2) {
     console.error("[组件异常]", (e2 && (e2.stack || e2.message)) || e2);
-    try { Script.setWidget(buildFallbackWidget("⚠️ 组件异常", String(e2?.message || e2).slice(0, 60))); } catch (_) { }
+    try { showWidget(buildFallbackWidget("⚠️ 组件异常", String(e2?.message || e2).slice(0, 60))); } catch (_) { }
     Script.complete();
   }
 }
 
-main();
+main().catch((e) => {
+  const msg = String((e && e.message) || e);
+  console.error("[主流程异常]", (e && e.stack) || msg);
+  if (config.runsInWidget || config.widgetFamily) {
+    try {
+      Script.setWidget(buildFallbackWidget("⚠️ 运行失败", msg.slice(0, 60)));
+      Script.complete();
+    } catch (_) { }
+    return;
+  }
+  throw e;
+});

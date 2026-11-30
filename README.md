@@ -5,7 +5,7 @@
 # ZEEHO
 > ⚠️本项目仅用于学习研究，禁止商用，使用产生一切风险自行承担
 
-极核ZEEHO电动车 **Loon / Quantumult X / Surge / Shadowrocket** 脚本：自动签到、社区积分任务、盲盒抽奖、车辆状态看板、远程车辆控制。HTML 可视化 BoxJS 面板，多账号管理，自动抓取 Token。另提供 **Windows 桌面版**、**Android APK**、**iOS 版（TrollStore）**、**单账号版（Android / iOS）** 与 **Scriptable 小组件脚本（单账号 / 多账号）**。
+极核ZEEHO电动车 **Loon / Quantumult X / Surge / Shadowrocket** 脚本：自动签到、社区积分任务、盲盒抽奖、车辆状态看板、远程车辆控制。HTML 可视化 BoxJS 面板，多账号管理，自动抓取 Token。另提供 **Windows 桌面版**、**Windows 命令行精简版**、**Android APK**、**iOS 版（TrollStore）**、**单账号版（Android / iOS）** 与 **Scriptable 小组件脚本（单账号 / 多账号）**。
 
 ## ✨ 主要功能
 
@@ -85,6 +85,15 @@
 - AppImage：运行 `chmod +x ZeehoPanel-Linux-*.AppImage && ./ZeehoPanel-Linux-*.AppImage`；deb：使用 `sudo apt install ./ZeehoPanel-Linux-*.deb` 安装
 - 从源码运行：安装 Node.js 20+，在仓库根目录执行 `cd desktop && npm install && npm start`
 
+### ⌨️ 命令行精简版（Windows CMD）
+- 单文件 [`zeeho-cli/极核签到.cmd`](zeeho-cli/极核签到.cmd)，双击即用；首次运行自动释放内置主程序，只需安装 Node.js
+- 每日定时签到 + 社区任务：发帖、点赞、评论、分享、删除临时动态，盲盒与连签积分统计
+- 多账号管理（添加 / 删除 / 修改昵称）、手机号验证码 / Token 登录（支持鼠标右键粘贴）
+- Token 过期提醒、签到失败重试 3 次后提醒、签到时间可改、开机自启、后台守护
+- 自动检测新版本并下载更新内置主程序，菜单显示当前 / 最新版本
+- 使用：双击 `极核签到.cmd` → 账号管理（添加 / 删除 / 修改昵称）→ 设置签到时间 → 开启开机自启 / 后台守护；账号与日志保存在 `zeeho-cli/data/`
+- 若 360 / Windows Defender 误报：优先使用 `启动.cmd`（非自解压版），或将 `zeeho-cli` 目录加入信任区；单文件 `极核签到.cmd` 因内含自解压脚本更容易被误报
+
 ### 📱 iOS 版（TrollStore / 巨魔）
 - WKWebView 面板 + 本地通知（签到结果、充电充满、车辆离线、充电完成、震动等车辆提醒）
 - 后台常驻充电监控（静音保活 + 每 3 分钟轮询车辆提醒/充满/离线）
@@ -93,6 +102,12 @@
 - 安装信息检测（巨魔/企业签/个人自签/开发者）
 - 单账号版：独立包名与独立小组件，可与多账号版同时安装
 - 下载：[ios-latest Release](https://github.com/cluck798/ZEEHO/releases/tag/ios-latest)（`ZeehoSignPanel.ipa` 多账号 / `ZeehoSinglePanel.ipa` 单账号），TrollStore 中点击 + 选择 IPA 安装，永久签名不掉签
+
+### 🐳 Docker 版（NAS / 软路由 / 服务器）
+- 零依赖 Node 镜像，浏览器直接访问面板，7×24 在线，不依赖手机后台
+- 一键启动：`cd docker && docker compose up -d --build`，打开 `http://<主机IP>:8787`
+- 镜像：`ghcr.io/cluck798/zeeho:latest`；支持 Basic Auth（`PANEL_USER` / `PANEL_PASS`）
+- 说明见 [docker/README.md](docker/README.md)
 
 ### 🤖 Android 版（APK）
 - 本地前台服务承载面板内核（QuickJS），支持车控、签到、小组件与后台任务

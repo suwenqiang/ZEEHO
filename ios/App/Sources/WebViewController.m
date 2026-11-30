@@ -38,6 +38,17 @@ static NSString * const kFetchBodyShim =
 // 后台充电/离线监控轮询间隔（秒）
 static const NSTimeInterval kMonitorTickInterval = 180.0;
 
+// 查找 Swift 类：优先无前缀名；旧写法下运行时名是「模块名.类名」，逐个模块回退尝试。
+static Class ZHFindSwiftClass(NSString *name) {
+    Class c = NSClassFromString(name);
+    if (c) return c;
+    for (NSString *mod in @[@"ZeehoPanel", @"ZeehoSingle"]) {
+        c = NSClassFromString([NSString stringWithFormat:@"%@.%@", mod, name]);
+        if (c) return c;
+    }
+    return nil;
+}
+
 @interface WebViewController () <WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) ZHDispatcher *dispatcher;
@@ -46,6 +57,14 @@ static const NSTimeInterval kMonitorTickInterval = 180.0;
 @property (nonatomic, strong) NSTimer *monitorTimer;
 @property (nonatomic, strong) UIView *loadingView;
 @property (nonatomic, assign) CFTimeInterval launchT0;
+// v1.2.58 手动「重新显示充电活动」：标记本次快照刷新由按钮触发，刷新完成后回执给面板
+@property (nonatomic, assign) BOOL manualLAPending;
+// v1.2.59 充电状态未知保护：记录最近一次确认充电中的时间，避免打开 App 时一次接口失败就把活动结束
+@property (nonatomic, assign) CFTimeInterval laLastChargingAt;
+- (void)updateChargeLiveActivity:(NSDictionary *)snap;
+- (void)updateChargeLiveActivity:(NSDictionary *)snap forceRestart:(BOOL)force;
+- (BOOL)snapshotCharging:(NSDictionary *)snap;
+- (void)zhLAResult:(BOOL)ok message:(NSString *)msg;
 @end
 
 @implementation WebViewController
@@ -72,6 +91,9 @@ static UIColor *ZHPanelBackgroundColor(void) {
     [userCtrl addScriptMessageHandler:self name:@"dashcam"];
     [userCtrl addScriptMessageHandler:self name:@"openExternal"];
     [userCtrl addScriptMessageHandler:self name:@"notify"];
+    [userCtrl addScriptMessageHandler:self name:@"chargeActivity"];
+    // v1.2.61 一键跳到本应用系统设置（实时活动开关）
+    [userCtrl addScriptMessageHandler:self name:@"openAppSettings"];
     // v2.16.39 原生桥：版本号 / 打开外部链接（检查更新下载用）
     NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
     NSString *nativeBridge = [NSString stringWithFormat:
@@ -79,6 +101,8 @@ static UIColor *ZHPanelBackgroundColor(void) {
         "window.ZeehoNative.appVersion=function(){return '%@'};"
         "window.ZeehoNative.openExternal=function(u){try{window.webkit.messageHandlers.openExternal.postMessage(String(u||''))}catch(e){}};"
         "window.ZeehoNative.notify=function(t,b){try{window.webkit.messageHandlers.notify.postMessage({title:String(t||''),body:String(b||'')})}catch(e){}};"
+        "window.ZeehoNative.showChargeLiveActivity=function(){try{window.webkit.messageHandlers.chargeActivity.postMessage(null)}catch(e){}};"
+        "window.ZeehoNative.openAppSettings=function(){try{window.webkit.messageHandlers.openAppSettings.postMessage(null)}catch(e){}};"
         "window.ZeehoNative.hideSplash=function(){try{window.webkit.messageHandlers.hideLoading.postMessage(null)}catch(e){}};",
         appVer];
     [userCtrl addUserScript:[[WKUserScript alloc] initWithSource:nativeBridge
@@ -212,6 +236,48 @@ static UIColor *ZHPanelBackgroundColor(void) {
 
     [self startBackgroundKeepAlive];
     [self startMonitorTimer];
+    // v1.2.53 回到前台立即刷新快照（顺带更新充电实时活动，避免只在 3 分钟 tick 时才更新）
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(appDidBecomeActive)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+    // v1.2.60 实时活动真实结果回执（Swift 侧 Activity.request 成功/失败后通知面板）
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onLiveActivityResult:)
+                                                 name:@"ZHLiveActivityResult"
+                                               object:nil];
+    // v1.2.66 iOS 16.1 后台更新实时活动前暂停常驻音频（否则系统会拦掉更新）
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(pauseKeepAliveForLiveActivity)
+                                                 name:@"ZHPauseKeepAlive"
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(resumeKeepAliveForLiveActivity)
+                                                 name:@"ZHResumeKeepAlive"
+                                               object:nil];
+}
+
+// 暂停常驻音频：让系统不再把 App 视为「后台播放音频」，否则 iOS 16.1 会丢弃实时活动更新
+- (void)pauseKeepAliveForLiveActivity {
+    [self.silencePlayer pause];
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:NULL];
+}
+
+- (void)resumeKeepAliveForLiveActivity {
+    [[AVAudioSession sharedInstance] setActive:YES error:NULL];
+    if (self.silencePlayer && !self.silencePlayer.isPlaying) [self.silencePlayer play];
+}
+
+- (void)appDidBecomeActive {
+    [self refreshWidgetSnapshot];
+}
+
+- (void)onLiveActivityResult:(NSNotification *)note {
+    BOOL ok = [note.userInfo[@"ok"] boolValue];
+    NSString *msg = [note.userInfo[@"msg"] isKindOfClass:[NSString class]] ? note.userInfo[@"msg"] : @"";
+    [self zhLAResult:ok message:msg];
 }
 
 // v1.2.42 启动提速：页面首帧完成即撤开屏；通知授权与小组件快照延后，避免抢占启动资源
@@ -339,25 +405,59 @@ static UIColor *ZHPanelBackgroundColor(void) {
                          headers:@{}
                             body:nil
                       completion:^(NSInteger status, NSDictionary *respHeaders, NSString *respBody) {
-        if (status != 200 || !respBody.length) return;
+        if (status != 200 || !respBody.length) {
+            if (self.manualLAPending) {
+                self.manualLAPending = NO;
+                [self zhLAResult:NO message:@"车辆状态刷新失败，请检查网络后重试"];
+            }
+            return;
+        }
+        // v2.16.52 充电实时活动：先解析快照，充电中显示锁屏卡片 / 灵动岛，停止充电后自动结束
+        NSDictionary *snap = nil;
+        NSData *jsonData = [respBody dataUsingEncoding:NSUTF8StringEncoding];
+        if (jsonData) {
+            snap = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:NULL];
+        }
+        // v1.2.56 只有快照真正成功且拿到车辆数据时才更新/结束活动，
+        // 避免一次网络失败（ok=false、字段全 0）被误判成「未充电」而把活动结束掉。
+        BOOL snapOk = [snap[@"ok"] isKindOfClass:[NSNumber class]] && [snap[@"ok"] boolValue];
+        BOOL hasVehicle = [snap[@"hasVehicle"] isKindOfClass:[NSNumber class]] && [snap[@"hasVehicle"] boolValue];
+        if (snapOk && hasVehicle) {
+            [self updateChargeLiveActivity:snap forceRestart:(self.manualLAPending && [self snapshotCharging:snap])];
+        }
+        // v1.2.58 手动唤起：刷新完成后把真实结果回执给面板（未充电 / 刷新失败都不再静默）
+        // 充电中时不在这里回执，交给 Swift 侧 Activity.request 完成后回执真实启动结果
+        if (self.manualLAPending) {
+            self.manualLAPending = NO;
+            BOOL known = YES;
+            if ([snap[@"chargeKnown"] isKindOfClass:[NSNumber class]]) known = [snap[@"chargeKnown"] boolValue];
+            BOOL charging = snapOk && hasVehicle && [self snapshotCharging:snap];
+            if (!charging) {
+                NSString *msg;
+                if (!snapOk || !hasVehicle) {
+                    msg = @"车辆状态刷新失败，请稍后重试";
+                } else if (!known) {
+                    msg = @"暂时拿不到充电状态，请稍后再试";
+                } else {
+                    msg = @"当前未在充电，实时活动只在充电时显示";
+                }
+                [self zhLAResult:NO message:msg];
+            }
+        }
         NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetAppGroup];
         if (!dir) return;
         NSURL *file = [dir URLByAppendingPathComponent:@"widget_snapshot.json"];
         [respBody writeToFile:file.path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         void (^reload)(void) = ^{
-            // 通过 ObjC runtime 调用 WidgetBridge.reloadAll()（Swift 桥接类，@objcMembers 暴露到 ObjC runtime）
-            Class bridgeClass = NSClassFromString(@"WidgetBridge");
+            // 通过 ObjC runtime 调用 WidgetBridge.reloadAll()（Swift 桥接类，已用 @objc 固定运行时名）
+            Class bridgeClass = ZHFindSwiftClass(@"WidgetBridge");
             if (bridgeClass) {
                 [bridgeClass performSelector:NSSelectorFromString(@"reloadAll")];
             }
         };
         // v2.16.45 车辆照片：下载并下采样（宽 ≤420px）写入 App Group，再刷新小组件
         NSString *imgUrl = @"";
-        NSData *jsonData = [respBody dataUsingEncoding:NSUTF8StringEncoding];
-        if (jsonData) {
-            NSDictionary *snap = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:NULL];
-            if ([snap[@"vehicleImageUrl"] isKindOfClass:[NSString class]]) imgUrl = snap[@"vehicleImageUrl"];
-        }
+        if ([snap[@"vehicleImageUrl"] isKindOfClass:[NSString class]]) imgUrl = snap[@"vehicleImageUrl"];
         if (imgUrl.length > 0 && ([imgUrl hasPrefix:@"http://"] || [imgUrl hasPrefix:@"https://"])) {
             NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:imgUrl]
                                                                  completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -388,6 +488,56 @@ static UIColor *ZHPanelBackgroundColor(void) {
     }];
 }
 
+// v2.16.52 充电实时活动：把快照里的充电数据交给 ActivityKit（iOS 16.1+ 生效，旧系统自动忽略）
+- (BOOL)snapshotCharging:(NSDictionary *)snap {
+    NSString *cs = [snap[@"chargeState"] isKindOfClass:[NSString class]] ? snap[@"chargeState"] : @"";
+    return [cs containsString:@"充电"] && ![cs containsString:@"未充电"];
+}
+
+- (void)updateChargeLiveActivity:(NSDictionary *)snap {
+    [self updateChargeLiveActivity:snap forceRestart:NO];
+}
+
+// forceRestart=YES：手动重新唤起时先结束旧活动再重建，避免旧卡片残留状态导致新卡片不刷新
+- (void)updateChargeLiveActivity:(NSDictionary *)snap forceRestart:(BOOL)force {
+    BOOL charging = [self snapshotCharging:snap];
+    // v1.2.59 关键修复：充电接口本次没拉到（chargeKnown=false）时不能当作「已停止充电」，
+    // 否则打开 App / 点击锁屏卡片触发一次刷新失败，就会把实时活动结束，灵动岛从此不再显示。
+    BOOL known = YES;
+    if ([snap[@"chargeKnown"] isKindOfClass:[NSNumber class]]) known = [snap[@"chargeKnown"] boolValue];
+    if (charging) {
+        self.laLastChargingAt = CACurrentMediaTime();
+    } else {
+        if (!known) {
+            // 状态未知：保持现有活动；只有长时间（>30 分钟）都拿不到状态才结束，避免卡片一直停在旧数据
+            if (self.laLastChargingAt <= 0 || CACurrentMediaTime() - self.laLastChargingAt < 1800) {
+                NSLog(@"[ZH] 充电状态未知，保持现有实时活动");
+                return;
+            }
+        }
+    }
+    NSNumber *socN = [snap[@"soc"] isKindOfClass:[NSNumber class]] ? snap[@"soc"] : @0;
+    NSNumber *powerN = [snap[@"power"] isKindOfClass:[NSNumber class]] ? snap[@"power"] : @0;
+    NSNumber *remainN = [snap[@"chargeRemainSec"] isKindOfClass:[NSNumber class]] ? snap[@"chargeRemainSec"] : @0;
+    NSNumber *voltN = [snap[@"voltage"] isKindOfClass:[NSNumber class]] ? snap[@"voltage"] : @0;
+    NSString *name = [snap[@"vehicleName"] isKindOfClass:[NSString class]] ? snap[@"vehicleName"] : @"极核 ZEEHO";
+    NSDictionary *info = @{
+        @"charging": @(charging),
+        @"soc": @([socN intValue]),
+        @"power": @([powerN intValue]),
+        @"remain": @([remainN intValue]),
+        @"voltage": @([voltN doubleValue]),
+        @"vehicleName": name,
+        @"restart": @(force)
+    };
+    Class liveClass = ZHFindSwiftClass(@"ZeehoLiveActivityBridge");
+    if (liveClass) {
+        [liveClass performSelector:NSSelectorFromString(@"updateWithInfo:") withObject:info];
+    } else {
+        NSLog(@"[ZH] 实时活动桥未找到（ZeehoLiveActivityBridge）");
+    }
+}
+
 #pragma mark - WKScriptMessageHandler
 
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -413,6 +563,41 @@ static UIColor *ZHPanelBackgroundColor(void) {
         NSString *rid = [NSString stringWithFormat:@"zeeho_panel_%f", CACurrentMediaTime()];
         UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:rid content:content trigger:nil];
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:nil];
+    }
+    // v1.2.57 手动重新显示充电实时活动（用户关闭锁屏卡片后可再次唤起）
+    // v1.2.58：快照缺失 / 已不是充电态时不再静默，改为主动刷新一次并把结果回执给面板
+    if ([message.name isEqualToString:@"chargeActivity"]) {
+        NSDictionary *snap = nil;
+        NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kWidgetAppGroup];
+        if (dir) {
+            NSURL *file = [dir URLByAppendingPathComponent:@"widget_snapshot.json"];
+            NSData *d = [NSData dataWithContentsOfURL:file];
+            if (d) {
+                id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+                if ([obj isKindOfClass:[NSDictionary class]]) snap = obj;
+            }
+        }
+        BOOL snapOk = [snap[@"ok"] isKindOfClass:[NSNumber class]] && [snap[@"ok"] boolValue];
+        BOOL hasVehicle = [snap[@"hasVehicle"] isKindOfClass:[NSNumber class]] && [snap[@"hasVehicle"] boolValue];
+        if (!ZHFindSwiftClass(@"ZeehoLiveActivityBridge")) {
+            [self zhLAResult:NO message:@"当前系统不支持实时活动（需 iOS 16.1+）"];
+            return;
+        }
+        if (snapOk && hasVehicle && [self snapshotCharging:snap]) {
+            // 真实结果由 Swift 侧 Activity.request 完成后回执，这里只提示进行中
+            [self zhLAResult:YES message:@"正在唤起实时活动…"];
+            [self updateChargeLiveActivity:snap forceRestart:YES];
+        } else {
+            self.manualLAPending = YES;
+            [self zhLAResult:YES message:@"正在刷新车辆状态…"];
+            [self refreshWidgetSnapshot];
+        }
+    }
+    // v1.2.61 打开本应用系统设置（用户可在里面打开「实时活动」）
+    if ([message.name isEqualToString:@"openAppSettings"]) {
+        NSURL *u = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+        if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+        return;
     }
     // 行车记录仪 RTSP 桥接
     if ([message.name isEqualToString:@"dashcam"]) {
@@ -441,6 +626,18 @@ static UIColor *ZHPanelBackgroundColor(void) {
 // JS 执行辅助
 - (void)evaluateJS:(NSString *)js {
     [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+// v1.2.58 实时活动手动唤起结果回执（面板里弹 toast，避免点了没有任何反馈）
+- (void)zhLAResult:(BOOL)ok message:(NSString *)msg {
+    NSString *safe = [msg stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    safe = [safe stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    safe = [safe stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    NSString *js = [NSString stringWithFormat:@"window.__zhLAResult&&window.__zhLAResult(%@,'%@')",
+                    ok ? @"true" : @"false", safe];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self evaluateJS:js];
+    });
 }
 
 #pragma mark - WKNavigationDelegate

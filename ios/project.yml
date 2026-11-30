@@ -15,6 +15,7 @@ targets:
     sources:
       - path: App/Sources
       - path: App/Resources
+      - path: Shared
       - path: App/Info.plist
         buildPhase: none
     settings:
@@ -27,15 +28,17 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_BITCODE: "NO"
         IPHONEOS_DEPLOYMENT_TARGET: "14.0"
-        OTHER_LDFLAGS: "-weak_framework WidgetKit"
+        OTHER_LDFLAGS: "-weak_framework WidgetKit -weak_framework ActivityKit"
     dependencies:
       - target: ZeehoWidget
+      - target: ZeehoLiveWidget
   ZeehoSingle:
     type: application
     platform: iOS
     sources:
       - path: App/Sources
       - path: App/Resources
+      - path: Shared
       - path: App/Info-Single.plist
         buildPhase: none
     settings:
@@ -48,11 +51,12 @@ targets:
         ENABLE_BITCODE: "NO"
         IPHONEOS_DEPLOYMENT_TARGET: "14.0"
         CODE_SIGN_ENTITLEMENTS: App/ZeehoSingle.entitlements
-        OTHER_LDFLAGS: "-weak_framework WidgetKit"
+        OTHER_LDFLAGS: "-weak_framework WidgetKit -weak_framework ActivityKit"
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) SINGLE_EDITION=1"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: SINGLE_EDITION
     dependencies:
       - target: ZeehoWidgetSingle
+      - target: ZeehoLiveWidgetSingle
   ZeehoWidget:
     type: app-extension
     platform: iOS
@@ -85,4 +89,40 @@ targets:
         ENABLE_BITCODE: "NO"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         SKIP_INSTALL: "NO"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: SINGLE_WIDGET
+  # 实时活动独立扩展（iOS 16.1 同一 bundle 内含桌面小组件时灵动岛可能不显示）
+  ZeehoLiveWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget/LiveSources
+      - path: Shared
+      - path: Widget/LiveInfo.plist
+        buildPhase: none
+    settings:
+      base:
+        PRODUCT_NAME: ZeehoLiveWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeho.signpanel.livewidget
+        INFOPLIST_FILE: Widget/LiveInfo.plist
+        ENABLE_BITCODE: "NO"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.1"
+        SKIP_INSTALL: "NO"
+        OTHER_LDFLAGS: "-weak_framework ActivityKit"
+  ZeehoLiveWidgetSingle:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget/LiveSources
+      - path: Shared
+      - path: Widget/LiveInfo.plist
+        buildPhase: none
+    settings:
+      base:
+        PRODUCT_NAME: ZeehoLiveWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeho.signpanel.single.livewidget
+        INFOPLIST_FILE: Widget/LiveInfo.plist
+        ENABLE_BITCODE: "NO"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.1"
+        SKIP_INSTALL: "NO"
+        OTHER_LDFLAGS: "-weak_framework ActivityKit"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: SINGLE_WIDGET
